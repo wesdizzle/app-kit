@@ -13,10 +13,13 @@ export declare const SESSION_COOKIE = "app_user_session";
 export declare const LEGACY_SESSION_COOKIE = "living_dex_session";
 export declare const DEFAULT_SESSION_DAYS = 30;
 export declare const SESSION_TTL_SECONDS: number;
+export declare const DOWNSTREAM_SESSION_DAYS = 1;
+export declare const DOWNSTREAM_SESSION_TTL_SECONDS: number;
 export declare const HOST_OIDC_STATE_COOKIE = "__Host-app_oidc_state";
 export declare const OIDC_STATE_COOKIE = "app_oidc_state";
 export declare const LEGACY_OIDC_STATE_COOKIE = "oidc_login_state";
 export declare const OIDC_STATE_TTL_SECONDS = 600;
+export declare const OIDC_BACKCHANNEL_LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout";
 export declare const KIT_DEGRADED_HEADER = "X-Kit-Degraded";
 export declare const KIT_SNAPSHOT_TIMESTAMP_HEADER = "X-Kit-Snapshot-Timestamp";
 /**
@@ -30,6 +33,8 @@ export interface SessionUser {
     username: string;
     role: UserRole;
     homeRegion?: string;
+    iat?: number;
+    iatMs?: number;
 }
 export interface OidcStatePayload {
     state: string;
@@ -55,6 +60,16 @@ export interface OidcIdTokenClaims {
     email_verified?: boolean;
     role?: UserRole;
 }
+export interface OidcLogoutTokenClaims {
+    iss: string;
+    sub: string;
+    aud: string | string[];
+    iat: number;
+    exp: number;
+    jti: string;
+    events: Record<string, Record<string, unknown>>;
+    sid?: string;
+}
 export declare function signSession(user: SessionUser, secret: string, days?: number, nowMs?: number): Promise<string>;
 export declare function verifySession(token: string | null | undefined, secret: string | undefined, nowMs?: number): Promise<SessionUser | null>;
 export declare function signOidcStateCookie(payload: Omit<OidcStatePayload, 'exp'> & {
@@ -71,12 +86,25 @@ export interface VerifyOidcIdTokenOptions {
     fetchFn?: typeof fetch;
     nowMs?: number;
 }
+export interface VerifyOidcLogoutTokenOptions {
+    issuer: string;
+    clientId: string;
+    fetchFn?: typeof fetch;
+    nowMs?: number;
+    clockSkewSeconds?: number;
+}
 /**
  * Cryptographically verifies an OIDC ID Token (ES256 or RS256) against the
  * provider's `.well-known/jwks.json` endpoint and validates standard OIDC claims,
- * explicitly rejecting OAuth2 `at+jwt` / `token_use: "access"` tokens.
+ * explicitly rejecting OAuth2 `at+jwt` / `token_use: "access"` and `logout+jwt` tokens.
  */
 export declare function verifyOidcIdToken(idToken: string | null | undefined, opts: VerifyOidcIdTokenOptions): Promise<OidcIdTokenClaims | null>;
+/**
+ * Cryptographically verifies an OIDC Back-Channel Logout 1.0 `logout_token` JWT
+ * against the provider's `.well-known/jwks.json` endpoint and enforces §2.6
+ * validation rules (including rejecting any token carrying a `nonce` claim).
+ */
+export declare function verifyOidcLogoutToken(logoutToken: string | null | undefined, opts: VerifyOidcLogoutTokenOptions): Promise<OidcLogoutTokenClaims | null>;
 export declare function parseCookies(header: string | null): Record<string, string>;
 export declare function isLoopbackRequest(input: Request | URL): boolean;
 export declare function isSecureOrigin(input: Request | URL): boolean;

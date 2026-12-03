@@ -1,6 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
+  DOWNSTREAM_SESSION_DAYS,
+  DOWNSTREAM_SESSION_TTL_SECONDS,
   HOST_SESSION_COOKIE,
+  OIDC_BACKCHANNEL_LOGOUT_EVENT,
   SESSION_COOKIE,
   base64UrlEncode,
   buildCspHeader,
@@ -24,6 +27,7 @@ import {
   signOidcStateCookie,
   signSession,
   verifyOidcIdToken,
+  verifyOidcLogoutToken,
   verifyOidcStateCookie,
   verifySession,
   withSecurityHeaders,
@@ -37,6 +41,7 @@ describe('@wesdizzle/app-kit/worker', () => {
 
   it('signs and verifies domain-separated sessions and preserves v1 fallback compatibility', async () => {
     const secret = '0123456789abcdef0123456789abcdef';
+    const fixedNowMs = 1_760_000_000_456;
     const token = await signSession(
       {
         id: 42,
@@ -45,17 +50,24 @@ describe('@wesdizzle/app-kit/worker', () => {
         homeRegion: 'Japan',
       },
       secret,
+      DOWNSTREAM_SESSION_DAYS,
+      fixedNowMs,
     );
 
-    const verified = await verifySession(token, secret);
+    expect(DOWNSTREAM_SESSION_DAYS).toBe(1);
+    expect(DOWNSTREAM_SESSION_TTL_SECONDS).toBe(86_400);
+
+    const verified = await verifySession(token, secret, fixedNowMs + 1000);
     expect(verified).toEqual({
       id: 42,
       username: 'alice',
       role: 'admin',
       homeRegion: 'Japan',
+      iat: 1_760_000_000,
+      iatMs: 1_760_000_000_456,
     });
 
-    // Legacy v1 unprefixed HMAC signature still verifies cleanly during rolling upgrade
+    // Legacy v1 unprefixed HMAC signature without iat/iatMs still verifies cleanly during rolling upgrade
     const legacyPayloadB64 = base64UrlEncode(
       new TextEncoder().encode(
         JSON.stringify({
@@ -459,6 +471,219 @@ describe('@wesdizzle/app-kit/worker', () => {
         fetchFn: mockFetch,
       }),
     ).toBeNull();
+
+    // Reject logout+jwt tokens replayed as ID tokens
+    const logoutJwtToken = await makeToken(
+      { typ: 'logout+jwt' },
+      {
+        jti: 'logout-1',
+        events: { [OIDC_BACKCHANNEL_LOGOUT_EVENT]: {} },
+      },
+    );
+    expect(
+      await verifyOidcIdToken(logoutJwtToken, {
+        issuer: 'https://auth.example.com',
+        clientId: 'test-client',
+        expectedNonce: 'n-123',
+        fetchFn: mockFetch,
+      }),
+    ).toBeNull();
+  });
+
+  it('verifies OIDC Back-Channel Logout tokens and enforces §2.6 claim & key-rotation rules', async () => {
+    const keyPair1 = (await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )) as CryptoKeyPair;
+    const publicJwk1 = (await crypto.subtle.exportKey(
+      'jwk',
+      keyPair1.publicKey,
+    )) as JsonWebKey;
+
+    const keyPair2 = (await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )) as CryptoKeyPair;
+    const publicJwk2 = (await crypto.subtle.exportKey(
+      'jwk',
+      keyPair2.publicKey,
+    )) as JsonWebKey;
+
+    let serveSecondKey = false;
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        keys: serveSecondKey
+          ? [
+              { ...publicJwk1, kid: 'k-1', alg: 'ES256', use: 'sig' },
+              { ...publicJwk2, kid: 'k-2', alg: 'ES256', use: 'sig' },
+            ]
+          : [{ ...publicJwk1, kid: 'k-1', alg: 'ES256', use: 'sig' }],
+      }),
+    })) as unknown as typeof fetch;
+
+    const nowMs = 1_760_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const makeLogoutJwt = async (
+      privateKey: CryptoKey,
+      kid: string,
+      headerExtra: Record<string, unknown>,
+      claimsOverride: Record<string, unknown>,
+      omitNonce = true,
+    ) => {
+      const headerB64 = base64UrlEncode(
+        new TextEncoder().encode(
+          JSON.stringify({
+            alg: 'ES256',
+            typ: 'logout+jwt',
+            kid,
+            ...headerExtra,
+          }),
+        ),
+      );
+      const baseClaims: Record<string, unknown> = {
+        iss: 'https://auth.example.com',
+        sub: '42',
+        aud: 'test-client',
+        iat: nowSec,
+        exp: nowSec + 120,
+        jti: 'jti-logout-1',
+        events: { [OIDC_BACKCHANNEL_LOGOUT_EVENT]: {} },
+      };
+      if (!omitNonce) {
+        baseClaims['nonce'] = 'forbidden-nonce';
+      }
+      const payload = { ...baseClaims, ...claimsOverride };
+      const payloadB64 = base64UrlEncode(
+        new TextEncoder().encode(JSON.stringify(payload)),
+      );
+      const sigBuf = await crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        privateKey,
+        new TextEncoder().encode(`${headerB64}.${payloadB64}`),
+      );
+      return `${headerB64}.${payloadB64}.${base64UrlEncode(new Uint8Array(sigBuf))}`;
+    };
+
+    // Valid logout+jwt
+    const valid = await makeLogoutJwt(keyPair1.privateKey, 'k-1', {}, {});
+    const verified = await verifyOidcLogoutToken(valid, {
+      issuer: 'https://auth.example.com',
+      clientId: 'test-client',
+      fetchFn: mockFetch,
+      nowMs,
+    });
+    expect(verified?.sub).toBe('42');
+    expect(verified?.jti).toBe('jti-logout-1');
+
+    // Reject if nonce is present (ID token confusion per §2.6)
+    const withNonce = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      {},
+      {},
+      false,
+    );
+    expect(
+      await verifyOidcLogoutToken(withNonce, {
+        issuer: 'https://auth.example.com',
+        clientId: 'test-client',
+        fetchFn: mockFetch,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    // Reject if typ is at+jwt or token_use is access
+    const accessTok = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      { typ: 'at+jwt' },
+      { token_use: 'access' },
+    );
+    expect(
+      await verifyOidcLogoutToken(accessTok, {
+        issuer: 'https://auth.example.com',
+        clientId: 'test-client',
+        fetchFn: mockFetch,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    // Reject missing/malformed events claim
+    const noEvents = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      {},
+      {
+        events: { 'https://example.com/other': {} },
+      },
+    );
+    expect(
+      await verifyOidcLogoutToken(noEvents, {
+        issuer: 'https://auth.example.com',
+        clientId: 'test-client',
+        fetchFn: mockFetch,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    // Reject wrong aud, wrong iss, missing jti, or expired exp
+    const wrongAud = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      {},
+      {
+        aud: 'other-client',
+      },
+    );
+    const missingJti = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      {},
+      {
+        jti: '',
+      },
+    );
+    const expired = await makeLogoutJwt(
+      keyPair1.privateKey,
+      'k-1',
+      {},
+      {
+        exp: nowSec - 120,
+      },
+    );
+    for (const bad of [wrongAud, missingJti, expired]) {
+      expect(
+        await verifyOidcLogoutToken(bad, {
+          issuer: 'https://auth.example.com',
+          clientId: 'test-client',
+          fetchFn: mockFetch,
+          nowMs,
+        }),
+      ).toBeNull();
+    }
+
+    // Key rotation: unknown kid triggers JWKS refetch after cooldown (61s)
+    serveSecondKey = true;
+    const rotated = await makeLogoutJwt(
+      keyPair2.privateKey,
+      'k-2',
+      {},
+      {
+        iat: nowSec + 61,
+        exp: nowSec + 181,
+      },
+    );
+    const rotatedVerified = await verifyOidcLogoutToken(rotated, {
+      issuer: 'https://auth.example.com',
+      clientId: 'test-client',
+      fetchFn: mockFetch,
+      nowMs: nowMs + 61_000,
+    });
+    expect(rotatedVerified?.sub).toBe('42');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it('enforces CSRF protection across POST/PUT/PATCH/DELETE including /api/auth/logout and Sec-Fetch-Site', () => {

@@ -51,11 +51,16 @@ export const SESSION_COOKIE = 'app_user_session';
 export const LEGACY_SESSION_COOKIE = 'living_dex_session';
 export const DEFAULT_SESSION_DAYS = 30;
 export const SESSION_TTL_SECONDS = DEFAULT_SESSION_DAYS * 24 * 60 * 60;
+export const DOWNSTREAM_SESSION_DAYS = 1;
+export const DOWNSTREAM_SESSION_TTL_SECONDS =
+  DOWNSTREAM_SESSION_DAYS * 24 * 60 * 60;
 
 export const HOST_OIDC_STATE_COOKIE = '__Host-app_oidc_state';
 export const OIDC_STATE_COOKIE = 'app_oidc_state';
 export const LEGACY_OIDC_STATE_COOKIE = 'oidc_login_state';
 export const OIDC_STATE_TTL_SECONDS = 600; // 10 minutes
+export const OIDC_BACKCHANNEL_LOGOUT_EVENT =
+  'http://schemas.openid.net/event/backchannel-logout';
 
 export const KIT_DEGRADED_HEADER = 'X-Kit-Degraded';
 export const KIT_SNAPSHOT_TIMESTAMP_HEADER = 'X-Kit-Snapshot-Timestamp';
@@ -106,6 +111,8 @@ export interface SessionUser {
   username: string;
   role: UserRole;
   homeRegion?: string;
+  iat?: number;
+  iatMs?: number;
 }
 
 interface SessionPayload {
@@ -115,6 +122,8 @@ interface SessionPayload {
   r?: UserRole;
   rol?: UserRole;
   hr?: string;
+  iat?: number;
+  iatMs?: number;
   exp: number;
 }
 
@@ -144,6 +153,17 @@ export interface OidcIdTokenClaims {
   role?: UserRole;
 }
 
+export interface OidcLogoutTokenClaims {
+  iss: string;
+  sub: string;
+  aud: string | string[];
+  iat: number;
+  exp: number;
+  jti: string;
+  events: Record<string, Record<string, unknown>>;
+  sid?: string;
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -154,12 +174,16 @@ export async function signSession(
   nowMs: number = Date.now(),
 ): Promise<string> {
   if (!secret) throw new Error('SESSION_SECRET is not configured.');
+  const issuedMs = Math.floor(nowMs);
+  const issuedSec = Math.floor(issuedMs / 1000);
   const payload: SessionPayload = {
     uid: user.id,
     un: user.username,
     r: user.role,
     ...(user.homeRegion ? { hr: user.homeRegion } : {}),
-    exp: Math.floor(nowMs / 1000) + Math.round(days * 86400),
+    iat: issuedSec,
+    iatMs: issuedMs,
+    exp: issuedSec + Math.round(days * 86400),
   };
   const body = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
   const sig = await crypto.subtle.sign(
@@ -223,6 +247,17 @@ export async function verifySession(
     }
     if (payload.exp < Math.floor(nowMs / 1000)) return null;
 
+    const iat =
+      typeof payload.iat === 'number' && Number.isFinite(payload.iat)
+        ? payload.iat
+        : undefined;
+    const iatMs =
+      typeof payload.iatMs === 'number' && Number.isFinite(payload.iatMs)
+        ? payload.iatMs
+        : iat !== undefined
+          ? iat * 1000
+          : undefined;
+
     const result: SessionUser = {
       id: payload.uid,
       username,
@@ -230,6 +265,12 @@ export async function verifySession(
     };
     if (typeof payload.hr === 'string' && payload.hr) {
       result.homeRegion = payload.hr;
+    }
+    if (iat !== undefined) {
+      result.iat = iat;
+    }
+    if (iatMs !== undefined) {
+      result.iatMs = iatMs;
     }
     return result;
   } catch {
@@ -416,96 +457,131 @@ export interface VerifyOidcIdTokenOptions {
   nowMs?: number;
 }
 
+export interface VerifyOidcLogoutTokenOptions {
+  issuer: string;
+  clientId: string;
+  fetchFn?: typeof fetch;
+  nowMs?: number;
+  clockSkewSeconds?: number;
+}
+
+interface VerifiedJwtParts {
+  typ: string | undefined;
+  payload: Record<string, unknown>;
+  nowMs: number;
+  nowSec: number;
+}
+
+async function verifyOidcJwksJwtCore(
+  token: string | null | undefined,
+  opts: {
+    issuer: string;
+    clientId: string;
+    fetchFn?: typeof fetch;
+    nowMs?: number;
+  },
+): Promise<VerifiedJwtParts | null> {
+  if (!token || !opts.issuer || !opts.clientId) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  const header = JSON.parse(decoder.decode(base64UrlDecode(headerB64))) as {
+    alg?: string;
+    kid?: string;
+    typ?: string;
+  };
+  if (header.alg !== 'ES256' && header.alg !== 'RS256') return null;
+
+  const typLower =
+    typeof header.typ === 'string' ? header.typ.toLowerCase() : undefined;
+  if (typLower === 'at+jwt') return null;
+
+  const nowMs = opts.nowMs ?? Date.now();
+  const normalizedIssuer = opts.issuer.trim().replace(/\/+$/, '');
+  const signingKey = await getOidcSigningKey(
+    normalizedIssuer,
+    header.kid,
+    header.alg,
+    opts.fetchFn ?? fetch,
+    nowMs,
+  );
+  if (!signingKey) return null;
+
+  const rawSig = base64UrlDecode(sigB64);
+  const sigBytes = header.alg === 'ES256' ? derToP1363(rawSig) : rawSig;
+  const verifyParams: EcdsaParams | AlgorithmIdentifier =
+    header.alg === 'ES256'
+      ? { name: 'ECDSA', hash: 'SHA-256' }
+      : { name: 'RSASSA-PKCS1-v1_5' };
+
+  const isValid = await crypto.subtle.verify(
+    verifyParams,
+    signingKey.key,
+    sigBytes as unknown as BufferSource,
+    encoder.encode(`${headerB64}.${payloadB64}`),
+  );
+  if (!isValid) return null;
+
+  const payload = JSON.parse(
+    decoder.decode(base64UrlDecode(payloadB64)),
+  ) as Record<string, unknown>;
+
+  if (
+    !payload ||
+    typeof payload['sub'] !== 'string' ||
+    !payload['sub'].trim() ||
+    typeof payload['iss'] !== 'string'
+  ) {
+    return null;
+  }
+
+  // Prevent RFC 9068 / OAuth2 access_token substitution
+  if (payload['token_use'] !== undefined && payload['token_use'] !== 'id') {
+    return null;
+  }
+
+  if (payload['iss'].replace(/\/+$/, '') !== normalizedIssuer) {
+    return null;
+  }
+
+  const rawAud = payload['aud'];
+  const audList = Array.isArray(rawAud)
+    ? rawAud
+    : typeof rawAud === 'string' && rawAud
+      ? [rawAud]
+      : [];
+  if (!audList.includes(opts.clientId)) {
+    return null;
+  }
+
+  return {
+    typ: typLower,
+    payload,
+    nowMs,
+    nowSec: Math.floor(nowMs / 1000),
+  };
+}
+
 /**
  * Cryptographically verifies an OIDC ID Token (ES256 or RS256) against the
  * provider's `.well-known/jwks.json` endpoint and validates standard OIDC claims,
- * explicitly rejecting OAuth2 `at+jwt` / `token_use: "access"` tokens.
+ * explicitly rejecting OAuth2 `at+jwt` / `token_use: "access"` and `logout+jwt` tokens.
  */
 export async function verifyOidcIdToken(
   idToken: string | null | undefined,
   opts: VerifyOidcIdTokenOptions,
 ): Promise<OidcIdTokenClaims | null> {
-  if (!idToken || !opts.issuer || !opts.clientId) return null;
   try {
-    const parts = idToken.split('.');
-    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
-    const [headerB64, payloadB64, sigB64] = parts;
+    const core = await verifyOidcJwksJwtCore(idToken, opts);
+    if (!core || core.typ === 'logout+jwt') return null;
 
-    const header = JSON.parse(decoder.decode(base64UrlDecode(headerB64))) as {
-      alg?: string;
-      kid?: string;
-      typ?: string;
-    };
-    if (header.alg !== 'ES256' && header.alg !== 'RS256') return null;
+    const payload = core.payload as unknown as OidcIdTokenClaims;
     if (
-      typeof header.typ === 'string' &&
-      header.typ.toLowerCase() === 'at+jwt'
+      typeof payload.exp !== 'number' ||
+      payload.exp <= core.nowSec ||
+      (typeof payload.nbf === 'number' && payload.nbf > core.nowSec + 60)
     ) {
-      return null;
-    }
-
-    const nowMs = opts.nowMs ?? Date.now();
-    const normalizedIssuer = opts.issuer.trim().replace(/\/+$/, '');
-    const signingKey = await getOidcSigningKey(
-      normalizedIssuer,
-      header.kid,
-      header.alg,
-      opts.fetchFn ?? fetch,
-      nowMs,
-    );
-    if (!signingKey) return null;
-
-    const rawSig = base64UrlDecode(sigB64);
-    const sigBytes = header.alg === 'ES256' ? derToP1363(rawSig) : rawSig;
-    const verifyParams: EcdsaParams | AlgorithmIdentifier =
-      header.alg === 'ES256'
-        ? { name: 'ECDSA', hash: 'SHA-256' }
-        : { name: 'RSASSA-PKCS1-v1_5' };
-
-    const isValid = await crypto.subtle.verify(
-      verifyParams,
-      signingKey.key,
-      sigBytes as unknown as BufferSource,
-      encoder.encode(`${headerB64}.${payloadB64}`),
-    );
-    if (!isValid) return null;
-
-    const payload = JSON.parse(
-      decoder.decode(base64UrlDecode(payloadB64)),
-    ) as OidcIdTokenClaims;
-
-    if (
-      !payload ||
-      typeof payload.sub !== 'string' ||
-      !payload.sub.trim() ||
-      typeof payload.iss !== 'string'
-    ) {
-      return null;
-    }
-
-    // Prevent RFC 9068 / OAuth2 access_token substitution into ID token verification
-    if (payload.token_use !== undefined && payload.token_use !== 'id') {
-      return null;
-    }
-
-    if (payload.iss.replace(/\/+$/, '') !== normalizedIssuer) {
-      return null;
-    }
-
-    const audList = Array.isArray(payload.aud)
-      ? payload.aud
-      : payload.aud
-        ? [payload.aud]
-        : [];
-    if (!audList.includes(opts.clientId)) {
-      return null;
-    }
-
-    const nowSec = Math.floor(nowMs / 1000);
-    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-      return null;
-    }
-    if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 60) {
       return null;
     }
 
@@ -522,6 +598,71 @@ export async function verifyOidcIdToken(
       ...payload,
       email_verified: payload.email_verified === true,
     };
+  } catch {
+    return null;
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Cryptographically verifies an OIDC Back-Channel Logout 1.0 `logout_token` JWT
+ * against the provider's `.well-known/jwks.json` endpoint and enforces §2.6
+ * validation rules (including rejecting any token carrying a `nonce` claim).
+ */
+export async function verifyOidcLogoutToken(
+  logoutToken: string | null | undefined,
+  opts: VerifyOidcLogoutTokenOptions,
+): Promise<OidcLogoutTokenClaims | null> {
+  try {
+    const core = await verifyOidcJwksJwtCore(logoutToken, opts);
+    if (!core) return null;
+
+    if (
+      core.typ !== undefined &&
+      core.typ !== 'logout+jwt' &&
+      core.typ !== 'jwt'
+    ) {
+      return null;
+    }
+
+    const p = core.payload;
+    // OIDC Back-Channel Logout 1.0 §2.6: logout_token MUST NOT contain a nonce claim
+    if ('nonce' in p && p['nonce'] !== undefined) {
+      return null;
+    }
+
+    if (typeof p['jti'] !== 'string' || !p['jti'].trim()) {
+      return null;
+    }
+
+    const events = p['events'];
+    if (!isPlainRecord(events)) {
+      return null;
+    }
+    const backchannelEvent = events[OIDC_BACKCHANNEL_LOGOUT_EVENT];
+    if (!isPlainRecord(backchannelEvent)) {
+      return null;
+    }
+
+    const iat = p['iat'];
+    const exp = p['exp'];
+    const skew = Math.max(0, Math.min(300, opts.clockSkewSeconds ?? 60));
+    if (
+      typeof iat !== 'number' ||
+      !Number.isFinite(iat) ||
+      typeof exp !== 'number' ||
+      !Number.isFinite(exp)
+    ) {
+      return null;
+    }
+    if (iat > core.nowSec + skew) return null;
+    if (exp < core.nowSec - skew) return null;
+    if (exp - iat > 600 || exp < iat) return null;
+
+    return p as unknown as OidcLogoutTokenClaims;
   } catch {
     return null;
   }
