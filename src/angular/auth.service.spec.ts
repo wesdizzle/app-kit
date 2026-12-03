@@ -196,6 +196,100 @@ describe('@wesdizzle/app-kit/angular KitAuthService', () => {
     service.ngOnDestroy();
   });
 
+  it('logs out locally and skips silent SSO when upstream status reports loggedOut: true', async () => {
+    const redirectSpy = vi
+      .spyOn(
+        KitAuthService.prototype as unknown as {
+          redirectTo: (url: string) => void;
+        },
+        'redirectTo',
+      )
+      .mockImplementation(() => {});
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/me') {
+          return {
+            ok: true,
+            json: async () => ({
+              authenticated: true,
+              oidcIssuer: 'https://auth.example.com',
+              oidcClientId: 'living-dex',
+              user: {
+                id: 1,
+                username: 'alice',
+                role: 'admin',
+                isPublic: false,
+              },
+            }),
+          } as Response;
+        }
+        if (url.startsWith('https://auth.example.com/api/auth/status')) {
+          return {
+            ok: true,
+            json: async () => ({
+              authenticated: false,
+              authorized: false,
+              cookiePresent: true,
+              loggedOut: true,
+              user: null,
+            }),
+          } as Response;
+        }
+        return { ok: true, json: async () => ({}) } as Response;
+      });
+
+    const service = new KitAuthService();
+    await service.ensureAuthLoaded();
+
+    expect(service.isAuthenticated()).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/auth/logout?silent=1',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(redirectSpy).not.toHaveBeenCalled();
+    service.ngOnDestroy();
+
+    // Logged-out guest does not bounce through silent SSO when upstream reports loggedOut: true
+    clearSilentSsoAttempt();
+    fetchSpy.mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return {
+          ok: true,
+          json: async () => ({
+            authenticated: false,
+            oidcIssuer: 'https://auth.example.com',
+            oidcClientId: 'living-dex',
+            user: null,
+          }),
+        } as Response;
+      }
+      if (url.startsWith('https://auth.example.com/api/auth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            authenticated: false,
+            authorized: false,
+            cookiePresent: false,
+            loggedOut: true,
+            user: null,
+          }),
+        } as Response;
+      }
+      return { ok: false } as Response;
+    });
+
+    const guestService = new KitAuthService();
+    await guestService.ensureAuthLoaded();
+
+    expect(guestService.isAutoSigningIn()).toBe(false);
+    expect(redirectSpy).not.toHaveBeenCalled();
+    guestService.ngOnDestroy();
+  });
+
   it('preserves authenticated session from localStorage cache when /api/auth/me returns 503 or offline error', async () => {
     const store = new Map<string, string>();
     vi.stubGlobal('localStorage', {

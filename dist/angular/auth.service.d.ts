@@ -32,6 +32,7 @@ export interface UpstreamOidcStatusResult {
     authenticated: boolean;
     authorized: boolean;
     cookiePresent?: boolean;
+    loggedOut?: boolean;
     degraded?: boolean;
     snapshotTimestamp?: string | null;
     preferences?: KitUserPreferences;

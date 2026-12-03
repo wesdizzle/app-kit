@@ -332,6 +332,9 @@ export async function checkUpstreamOidcStatus(oidcIssuer, oidcClientId) {
             cookiePresent: typeof data.cookiePresent === 'boolean'
                 ? data.cookiePresent
                 : undefined,
+            ...(data.loggedOut !== undefined
+                ? { loggedOut: Boolean(data.loggedOut) }
+                : {}),
             ...(data.degraded === true ? { degraded: true } : {}),
             ...(typeof data.snapshotTimestamp === 'string' && data.snapshotTimestamp
                 ? { snapshotTimestamp: data.snapshotTimestamp }
@@ -657,7 +660,9 @@ export class KitAuthService {
             this.redirectTo(this.getLoginUrl(returnTo, { prompt: 'none' }));
             return true;
         }
-        if (status.reachable && status.cookiePresent === false) {
+        if (status.reachable &&
+            status.cookiePresent === false &&
+            !status.loggedOut) {
             markSilentSsoAttempt(clientId);
             this.isAutoSigningIn.set(true);
             const returnTo = getCurrentReturnToPath('/');
@@ -680,10 +685,15 @@ export class KitAuthService {
         const status = await checkUpstreamOidcStatus(issuer, clientId);
         if (!status.reachable)
             return;
-        if (!status.authenticated && status.cookiePresent === false) {
+        if (!status.authenticated &&
+            status.cookiePresent === false &&
+            !status.loggedOut) {
             return;
         }
-        if (!status.authenticated || !status.user || !status.authorized) {
+        if (!status.authenticated ||
+            !status.user ||
+            !status.authorized ||
+            status.loggedOut) {
             await fetch('/api/auth/logout?silent=1', {
                 method: 'POST',
                 credentials: 'same-origin',
